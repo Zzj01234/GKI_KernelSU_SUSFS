@@ -13,16 +13,18 @@
 # ================================================================
 
 # 是否启用自定义提交 (true/false)
-custom=false
+custom=true
 
 # ==================== SUSFS 各分支的 commit hash ====================
 # 仅当 custom=true 时生效
 gki-android12-5.10=
-gki-android13-5.15=
+# K60 Pro（socrates / kalama）：上游 2026-11-06 成功构建所用提交
+gki-android13-5.15=d5df1d937361530787fafa920dea3a9b6dc8ebef
 gki-android14-6.1=
 gki-android15-6.6=
 gki-android16-6.12=
 
 # ==================== SukiSU 的 commit hash ====================
 # 仅当 custom=true 且使用 SukiSU 变体时生效
+# 留空：由工作流按 enable_susfs 选择分支（禁用 SUSFS 时走 Nova main）
 sukisu=
