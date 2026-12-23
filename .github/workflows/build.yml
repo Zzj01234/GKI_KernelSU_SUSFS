@@ -1520,6 +1520,13 @@ jobs:
           CONFIG_TMPFS_POSIX_ACL=y
           EOF
 
+          # 容器支持：Docker 需要的 macvlan 网络、CFS 带宽限制（cpu quota）与 cgroup pids 限制
+          for KCONFIG_OPT in CONFIG_MACVLAN CONFIG_CFS_BANDWIDTH CONFIG_CGROUP_PIDS; do
+            sed -i "/^${KCONFIG_OPT}=/d; /^# ${KCONFIG_OPT} is not set\$/d" "$DEFCONFIG"
+            echo "${KCONFIG_OPT}=y" >> "$DEFCONFIG"
+          done
+          echo "已启用容器相关内核配置: CONFIG_MACVLAN / CONFIG_CFS_BANDWIDTH / CONFIG_CGROUP_PIDS"
+
           # 禁用KSU 时源码里没有 KernelSU，CONFIG_KSU 不存在，写入会被 bazel 的 defconfig 检查拒绝
           if [ "${{ inputs.ksu_mode }}" != "禁用KSU" ]; then
             echo "CONFIG_KSU=y" >> "$DEFCONFIG"
