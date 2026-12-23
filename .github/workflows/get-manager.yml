@@ -30,6 +30,7 @@ jobs:
       CCACHE_HARDLINK: "true"
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       NOVA_GITHUB_REPO: SukiSU-Nova/SukiSU-Nova
+      NOVA_FORGEJO_API: https://git.nya.shirkneko.top:20003/api/v1/repos/shirkneko/SukiSU
 
     steps:
       - name: 🧐 Debug Workflow Caller Context
@@ -108,15 +109,28 @@ jobs:
           fi
 
           if [ "${{ inputs.kernelsu_variant }}" == "SukiSU" ]; then
-            # 管理器按 GitHub main 的版本判断；GitHub builtin 仍保留旧规则，不能用来筛新版 APK。
+            # 内核 Kbuild 优先用 SukiSU-Nova Forgejo 的 main 提交数计算 KSU_VERSION
+            # （见 kernel/Kbuild 的 RELEASE_COMMITS），这里必须同源计数，否则会选到落后于内核的管理器。
             MAIN_SHA=$(gh api "repos/$NOVA_GITHUB_REPO/commits/main" --jq '.sha')
             if ! [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]; then
               echo "::error::无法获取 SukiSU-Nova GitHub main 提交"
               exit 1
             fi
-            # 每页只返回一个提交，最后一页的页码就是同一提交快照的历史数量。
-            MAIN_COUNT=$(gh api --include "repos/$NOVA_GITHUB_REPO/commits?sha=$MAIN_SHA&per_page=1" |
-              sed -nE '/^[Ll][Ii][Nn][Kk]:/s/.*[?&]page=([0-9]+)>; rel="last".*/\1/p')
+            FORGEJO_MAIN_COUNT=""
+            if [ -n "${NOVA_FORGEJO_API:-}" ]; then
+              FORGEJO_MAIN_COUNT=$(curl -fsSL --retry 2 --connect-timeout 10 --max-time 60 \
+                -D - -o /dev/null "$NOVA_FORGEJO_API/commits?sha=main&limit=1" 2>/dev/null |
+                tr -d '\r' | sed -nE 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*([0-9]+).*/\1/p' | head -n 1)
+            fi
+            if [[ "$FORGEJO_MAIN_COUNT" =~ ^[0-9]+$ ]]; then
+              MAIN_COUNT="$FORGEJO_MAIN_COUNT"
+              echo "SukiSU-Nova Forgejo main 提交数: $MAIN_COUNT（与内核 Kbuild 同源）"
+            else
+              echo "::warning::SukiSU-Nova Forgejo 不可达，回退 GitHub main 提交数（可能与内核 Kbuild 相差几个提交）"
+              # 每页只返回一个提交，最后一页的页码就是同一提交快照的历史数量。
+              MAIN_COUNT=$(gh api --include "repos/$NOVA_GITHUB_REPO/commits?sha=$MAIN_SHA&per_page=1" |
+                sed -nE '/^[Ll][Ii][Nn][Kk]:/s/.*[?&]page=([0-9]+)>; rel="last".*/\1/p')
+            fi
             VERSION_RULE=$(gh api -H 'Accept: application/vnd.github.raw+json' \
               "repos/$NOVA_GITHUB_REPO/contents/kernel/Kbuild?ref=$MAIN_SHA")
             VERSION_BASE=$(awk '$1 == "VERSION_BASE" {print $3; exit}' <<< "$VERSION_RULE")
@@ -134,7 +148,7 @@ jobs:
               KSU_VERSION=$((VERSION_BASE + MAIN_COUNT - VERSION_OFFSET))
               NOVA_MIN_VERSION=$VERSION_BASE
             fi
-            echo "SukiSU-Nova GitHub main 提交数: $MAIN_COUNT，Manager 版本上限: $KSU_VERSION"
+            echo "SukiSU-Nova main 提交数: $MAIN_COUNT，Manager 版本上限: $KSU_VERSION"
             echo "NOVA_MIN_VERSION=$NOVA_MIN_VERSION" >> "$GITHUB_ENV"
           elif [ "${{ inputs.kernelsu_variant }}" == "SukiSU(40726)" ]; then
             KSU_VERSION=40726
@@ -213,9 +227,9 @@ jobs:
           fi
 
           download_nova_manager() (
-            local candidates name url tmp_dir
+            local candidates github_candidates forgejo_candidates name url tmp_dir
             # 正式 Release 的标签可能早于附件更新，版本号以官方 APK 文件名为准。
-            candidates=$(
+            github_candidates=$(
               {
                 gh api "repos/$NOVA_GITHUB_REPO/releases?per_page=20" || true
                 printf '\n'
@@ -227,7 +241,34 @@ jobs:
                   (.name | capture("^SukiSU_Nova_[A-Za-z0-9._-]+_(?<version>[0-9]+)-arm64-v8a-release\\.apk$")) as $apk |
                   ($apk.version | tonumber) as $version | select($version >= $min and $version <= $max) |
                   [$version, .name, .browser_download_url]
-                ] | sort_by(-.[0])[] | .[1:] | @tsv') || return 1
+                ] | sort_by(-.[0])[] | @tsv' 2>/dev/null) || true
+
+            # 新版管理器优先发布在 SukiSU-Nova 的 Forgejo 上（通用 APK，文件名不带架构后缀），
+            # GitHub Release 往往滞后；两者合并后按版本号从高到低挑选，与 Kbuild 版本算法同源。
+            forgejo_candidates=""
+            if [ -n "${NOVA_FORGEJO_API:-}" ]; then
+              forgejo_candidates=$(curl -fsSL --retry 2 --connect-timeout 10 --max-time 60 \
+                "$NOVA_FORGEJO_API/releases?limit=20" 2>/dev/null |
+                jq -r --argjson min "$NOVA_MIN_VERSION" --argjson max "$TARGET_KSU_VERSION" '
+                [ .[] | select((.draft // false) != true) | .assets[]? |
+                  select(.name | strings | test("^SukiSU_Nova_[A-Za-z0-9._-]+_[0-9]+(-arm64-v8a)?-release\\.apk$")) |
+                  (.name | capture("^SukiSU_Nova_[A-Za-z0-9._-]+_(?<version>[0-9]+)").version | tonumber) as $version |
+                  select($version >= $min and $version <= $max) |
+                  [$version, .name, .browser_download_url]
+                ] | sort_by(-.[0])[] | @tsv' 2>/dev/null) || true
+            fi
+
+            candidates=$(
+              {
+                printf '%s\n' "$forgejo_candidates"
+                printf '%s\n' "$github_candidates"
+              } | awk -F'\t' 'NF == 3 && !seen[$2]++' |
+                sort -s -t $'\t' -k1,1nr | cut -f2-
+            ) || true
+            if [ -n "$candidates" ]; then
+              echo "候选 SukiSU-Nova Manager："
+              while IFS=$'\t' read -r name _url; do echo "  - $name"; done <<< "$candidates"
+            fi
             [ -n "$candidates" ] || return 1
 
             tmp_dir=$(mktemp -d) || return 1
